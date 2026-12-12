@@ -246,6 +246,14 @@ def _scan_tap(vk: int) -> None:
     _send_scan(vk, False)
 
 
+def _scan_hold(vk: int, secs: float) -> None:
+    """Hold a key — a 60ms tap barely registers as movement; anti-AFK checks
+    that watch character position need real travel time."""
+    _send_scan(vk, True)
+    time.sleep(secs)
+    _send_scan(vk, False)
+
+
 def _take_foreground(hwnd: int) -> bool:
     """Grab foreground — Alt tap unlocks the foreground lock, then verify."""
     _send_vk(VK_LMENU)
@@ -262,14 +270,19 @@ def _take_foreground(hwnd: int) -> bool:
     return user32.GetForegroundWindow() == hwnd
 
 
-def inject_activity(hwnd: int, key: str = "TURN", go_back: bool = False) -> bool:
+def inject_activity(hwnd: int, key: str = "W", go_back: bool = True) -> bool:
     """Reset Roblox's idle timer: briefly take foreground, inject scancode
     input via SendInput, restore previous focus. Roblox only counts real
-    input to the focused window — posted window messages don't register."""
+    input to the focused window — posted window messages don't register.
+
+    Movement keys are HELD (randomized ~0.35-0.65s) so the character actually
+    travels — camera-only input doesn't satisfy games that anti-AFK by
+    watching character position. With go_back the reverse key is held for the
+    same duration, ending roughly where the character started."""
     if not hwnd:
         return False
     if key not in AFK_KEYS:
-        key = "TURN"
+        key = "W"
     fg = user32.GetForegroundWindow()
     was_iconic = is_iconic(hwnd)
     if hwnd != fg:
@@ -279,14 +292,19 @@ def inject_activity(hwnd: int, key: str = "TURN", go_back: bool = False) -> bool
         if not _take_foreground(hwnd):
             return False  # never inject keys into the wrong window
         time.sleep(0.1)
-    _scan_tap(AFK_KEYS[key])
     rev = _AFK_REVERSE.get(key)
     if key == "TURN":
+        _scan_tap(AFK_KEYS[key])
         time.sleep(0.1)
         _scan_tap(VK_RIGHT)
-    elif go_back and rev:
-        time.sleep(0.25)
-        _scan_tap(AFK_KEYS[rev])
+    elif rev:  # real movement key — hold it, then optionally reverse
+        hold = random.uniform(0.35, 0.65)
+        _scan_hold(AFK_KEYS[key], hold)
+        if go_back:
+            time.sleep(random.uniform(0.15, 0.3))
+            _scan_hold(AFK_KEYS[rev], hold)
+    else:  # NONE / SPACE — plain tap
+        _scan_tap(AFK_KEYS[key])
     time.sleep(0.06)
     if hwnd != fg:
         if fg and user32.IsWindow(fg):

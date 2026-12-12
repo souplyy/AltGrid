@@ -93,6 +93,15 @@ def ensure_btid(user_id: int) -> str:
     return ""
 
 
+def get_account_flag(user_id: int, key: str, default=None):
+    """Read a per-account flag fresh from disk — the single source of truth."""
+    with _lock:
+        for a in _load().get("accounts", []):
+            if a["user_id"] == user_id:
+                return a.get(key, default)
+    return default
+
+
 def set_account_flag(user_id: int, key: str, value) -> None:
     """Set a per-account flag (keep_active, no_trim, ...)."""
     with _lock:

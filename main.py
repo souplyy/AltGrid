@@ -5,6 +5,7 @@ Run: python main.py
 
 import io
 import os
+import random
 import sys
 import tempfile
 import threading
@@ -258,10 +259,10 @@ class AccountRow(ctk.CTkFrame):
         )
         self.key_menu.set(
             {"SPACE": "Jump", "NONE": "None", "TURN": "Turn"}.get(
-                account.get("afk_key", "TURN"), account.get("afk_key", "Turn"))
+                account.get("afk_key") or "W", account.get("afk_key") or "W")
         )
         self.key_menu.pack(anchor="w", pady=(2, 0))
-        self.back_var = ctk.BooleanVar(value=bool(account.get("afk_return")))
+        self.back_var = ctk.BooleanVar(value=bool(account.get("afk_return", True)))
         ctk.CTkCheckBox(
             toggles, text="Return", variable=self.back_var, width=54,
             checkbox_width=16, checkbox_height=16, font=ctk.CTkFont(size=11),
@@ -358,11 +359,11 @@ class ExtClientRow(ctk.CTkFrame):
         )
         self.key_menu.set(
             {"SPACE": "Jump", "NONE": "None", "TURN": "Turn"}.get(
-                app._ext_afk_key.get(self.pid, "TURN"),
-                app._ext_afk_key.get(self.pid, "Turn"))
+                app._ext_afk_key.get(self.pid, "W"),
+                app._ext_afk_key.get(self.pid, "W"))
         )
         self.key_menu.pack(anchor="w", pady=(2, 0))
-        self.back_var = ctk.BooleanVar(value=self.pid in app._ext_afk_back)
+        self.back_var = ctk.BooleanVar(value=self.pid not in app._ext_afk_noback)
         ctk.CTkCheckBox(
             toggles, text="Return", variable=self.back_var, width=54,
             checkbox_width=16, checkbox_height=16, font=ctk.CTkFont(size=11),
@@ -388,9 +389,9 @@ class ExtClientRow(ctk.CTkFrame):
 
     def _toggle_back(self):
         if self.back_var.get():
-            self.app._ext_afk_back.add(self.pid)
+            self.app._ext_afk_noback.discard(self.pid)
         else:
-            self.app._ext_afk_back.discard(self.pid)
+            self.app._ext_afk_noback.add(self.pid)
 
     def set_mem(self, mb: float):
         self.sub_lbl.configure(
@@ -462,27 +463,33 @@ class GameOverlay(ctk.CTkToplevel):
         )
 
     def _sync(self):
+        uid = self.account["user_id"]
         self.name_lbl.configure(
             text="Alt" if self.app.hide_names
             else (self.account.get("display_name") or self.account["username"])
         )
-        self._paint(self.trim_btn, not self.account.get("no_trim"))
-        self._paint(self.act_btn, bool(self.account.get("keep_active")))
-        row = self.app._row_for(self.account["user_id"])
+        # read live from disk — the snapshot dict goes stale whenever any
+        # other control writes, and inverting stale state re-enables things
+        # the user just turned off
+        trim_on = not bool(store.get_account_flag(uid, "no_trim", False))
+        keep = bool(store.get_account_flag(uid, "keep_active", False))
+        self._paint(self.trim_btn, trim_on)
+        self._paint(self.act_btn, keep)
+        row = self.app._row_for(uid)
         if row:
-            row.trim_var.set(not self.account.get("no_trim"))
-            row.keep_var.set(bool(self.account.get("keep_active")))
+            row.trim_var.set(trim_on)
+            row.keep_var.set(keep)
 
     def _toggle_trim(self):
-        cur = not self.account.get("no_trim")
-        self.account["no_trim"] = cur
-        store.set_account_flag(self.account["user_id"], "no_trim", cur)
+        uid = self.account["user_id"]
+        cur = not bool(store.get_account_flag(uid, "no_trim", False))
+        store.set_account_flag(uid, "no_trim", cur)
         self._sync()
 
     def _toggle_active(self):
-        cur = not bool(self.account.get("keep_active"))
-        self.account["keep_active"] = cur
-        store.set_account_flag(self.account["user_id"], "keep_active", cur)
+        uid = self.account["user_id"]
+        cur = not bool(store.get_account_flag(uid, "keep_active", False))
+        store.set_account_flag(uid, "keep_active", cur)
         self._sync()
 
     def set_mem(self, mb: float):
@@ -721,7 +728,8 @@ class App(ctk.CTk):
         self._ext_active: set[int] = set()   # external pids to keep alive
         self._ext_notrim: set[int] = set()   # external pids excluded from trims
         self._ext_afk_key: dict[int, str] = {}
-        self._ext_afk_back: set[int] = set()
+        self._ext_afk_noback: set[int] = set()   # external pids with Return OFF
+        self._afk_due: dict[str, float] = {}   # client key -> next nudge time
         self._throttled: dict[int, int] = {}   # pid -> process handle
         self._throttle_stop = threading.Event()
         self._afk_running = False
@@ -917,9 +925,7 @@ class App(ctk.CTk):
         while not self._watch_stop.wait(4):
             clients = launcher.roblox_clients()
             self.after(0, lambda c=clients: self._update_running(c))
-            now = time.time()
-            if now - self._last_ping >= 300 and self._ping_keep_active(clients):
-                self._last_ping = now
+            self._ping_keep_active(clients)  # self-schedules per-client
 
     def _update_running(self, clients: list[dict]):
         btid_map = {c["btid"]: c for c in clients if c["btid"]}
@@ -967,7 +973,7 @@ class App(ctk.CTk):
                 self._ext_active.discard(pid)
                 self._ext_notrim.discard(pid)
                 self._ext_afk_key.pop(pid, None)
-                self._ext_afk_back.discard(pid)
+                self._ext_afk_noback.discard(pid)
                 if self._alive(row):
                     row.destroy()
         for c in ext:
@@ -1202,46 +1208,79 @@ class App(ctk.CTk):
             or True, daemon=True,
         ).start()
 
+    def _collect_afk_targets(self, clients: list[dict]) -> list[tuple]:
+        """(id, hwnd, key, go_back, label) for every AFK-enabled client."""
+        btid_map = {c["btid"]: c for c in clients if c["btid"]}
+        targets = []
+        for acc in store.list_accounts():
+            if not acc.get("keep_active"):
+                continue
+            c = btid_map.get(acc.get("btid") or "")
+            if not c:
+                continue
+            hwnd = launcher.find_window_for_pid(c["pid"])
+            if not hwnd:
+                continue
+            key = acc.get("afk_key") or "W"
+            go_back = bool(acc.get("afk_return", True))  # Return is opt-out
+            label = "Alt" if self.hide_names else "@" + acc["username"]
+            targets.append((acc.get("btid") or f"acc{acc['user_id']}", hwnd, key, go_back, label))
+        for pid in set(self._ext_active):
+            hwnd = launcher.find_window_for_pid(pid)
+            if not hwnd:
+                continue
+            targets.append((
+                f"ext{pid}", hwnd,
+                self._ext_afk_key.get(pid, "W"),
+                pid not in self._ext_afk_noback,
+                f"pid {pid}",
+            ))
+        return targets
+
     def _ping_keep_active(self, clients: list[dict], force: bool = False) -> bool:
-        """Nudge every AFK-enabled client via focus + real SendInput.
-        Returns False while the user is mid-input so the cycle retries soon."""
-        if not force and launcher.last_input_ms() < 1500:
+        """Nudge AFK-enabled clients via focus + real SendInput.
+
+        Normally nudges at most ONE due client per call — staggered so the
+        focus flicker is a single brief blip instead of every client at once,
+        with randomized 200-320s per-client intervals. force=True (Nudge Now)
+        does them all. Returns False while the user is mid-input."""
+        if launcher.last_input_ms() < 1500:
             return False
+        targets = self._collect_afk_targets(clients)
+        # prune schedules for clients that are gone/disabled
+        live = {t[0] for t in targets}
+        for k in list(self._afk_due):
+            if k not in live:
+                self._afk_due.pop(k, None)
+        if not targets:
+            return True
+        now = time.time()
+        if force:
+            due = targets
+        else:
+            # first sighting: stagger initial due times so batch-launched
+            # clients don't sync up into one big flicker-fest
+            for t in targets:
+                self._afk_due.setdefault(t[0], now + random.uniform(30, 200))
+            due = [t for t in targets if now >= self._afk_due.get(t[0], now + 1e9)][:1]
+            if not due:
+                return True
         self._afk_running = True
-        nudged, missed = 0, 0
+        nudged, missed, names = 0, 0, []
         try:
-            btid_map = {c["btid"]: c for c in clients if c["btid"]}
-            fg = launcher.foreground_hwnd()
-            for acc in store.list_accounts():
-                if not acc.get("keep_active"):
-                    continue
-                c = btid_map.get(acc.get("btid") or "")
-                if not c:
-                    continue
-                hwnd = launcher.find_window_for_pid(c["pid"])
-                if not hwnd:
-                    continue
-                ok = launcher.inject_activity(
-                    hwnd, key=acc.get("afk_key") or "TURN",
-                    go_back=bool(acc.get("afk_return")),
-                )
+            for key_id, hwnd, key, go_back, label in due:
+                ok = launcher.inject_activity(hwnd, key=key, go_back=go_back)
+                self._afk_due[key_id] = time.time() + random.uniform(200, 320)
                 nudged += ok
                 missed += not ok
-                time.sleep(0.15)
-            # external clients opted into keep-active
-            for pid in set(self._ext_active):
-                hwnd = launcher.find_window_for_pid(pid)
-                if not hwnd:
-                    continue
-                ok = launcher.inject_activity(
-                    hwnd, key=self._ext_afk_key.get(pid, "TURN"),
-                    go_back=pid in self._ext_afk_back,
-                )
-                nudged += ok
-                missed += not ok
+                if ok:
+                    names.append(label)
                 time.sleep(0.15)
             if nudged or missed:
-                msg = f"Keep-alive: nudged {nudged} client(s)"
+                msg = f"Keep-alive: nudged {nudged}"
+                if names:
+                    shown = ", ".join(names[:3]) + ("…" if len(names) > 3 else "")
+                    msg += f" ({shown})"
                 if missed:
                     msg += f" — {missed} failed to take focus"
                 self.after(0, lambda m=msg: self.set_status(m))

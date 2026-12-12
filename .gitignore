@@ -17,3 +17,8 @@ dist/
 _thumb_test*.py
 _esc_test.py
 rk_*.cs
+
+# foreign project junk that lives in this folder
+checkpoints/
+override.txt
+requirements.compiled
