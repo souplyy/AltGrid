@@ -65,17 +65,37 @@ def apply_update(new_exe_path: str) -> None:
     exe = os.path.abspath(sys.executable)
     pid = os.getpid()
     bat = os.path.join(tempfile.gettempdir(), "altgrid_update.bat")
+    # Notes on the contortions below:
+    # - PyInstaller onefile exes run as TWO processes (bootloader + app) and
+    #   both lock the exe image — so we don't trust the pid wait alone, the
+    #   move itself retries until nothing holds the file (~40s budget).
+    # - `timeout` errors out without a console; ping is the reliable sleep.
+    # - OneDrive-synced folders fight file replacement — the retry loop is
+    #   also what usually wins that fight, but install outside OneDrive anyway.
     with open(bat, "w", encoding="ascii") as f:
         f.write(
             "@echo off\r\n"
+            "setlocal enabledelayedexpansion\r\n"
+            f'set "TARGET={exe}"\r\n'
+            f'set "NEW={new_exe_path}"\r\n'
             ":wait\r\n"
             f'tasklist /FI "PID eq {pid}" | findstr /C:"{pid}" >nul\r\n'
             "if not errorlevel 1 (\r\n"
-            "    timeout /t 1 /nobreak >nul\r\n"
+            "    ping -n 2 127.0.0.1 >nul\r\n"
             "    goto wait\r\n"
             ")\r\n"
-            f'move /y "{new_exe_path}" "{exe}"\r\n'
-            f'start "" "{exe}"\r\n'
+            "set /a tries=0\r\n"
+            ":mv\r\n"
+            'move /y "%NEW%" "%TARGET%" >nul 2>&1\r\n'
+            "if errorlevel 1 (\r\n"
+            "    set /a tries+=1\r\n"
+            "    if !tries! geq 40 goto done\r\n"
+            "    ping -n 2 127.0.0.1 >nul\r\n"
+            "    goto mv\r\n"
+            ")\r\n"
+            ":done\r\n"
+            'start "" "%TARGET%"\r\n'
+            'del "%NEW%" 2>nul\r\n'
             'del "%~f0"\r\n'
         )
     subprocess.Popen(
