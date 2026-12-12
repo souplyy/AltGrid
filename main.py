@@ -923,9 +923,12 @@ class App(ctk.CTk):
 
     def _watchdog(self):
         while not self._watch_stop.wait(4):
-            clients = launcher.roblox_clients()
-            self.after(0, lambda c=clients: self._update_running(c))
-            self._ping_keep_active(clients)  # self-schedules per-client
+            try:
+                clients = launcher.roblox_clients()
+                self.after(0, lambda c=clients: self._update_running(c))
+                self._ping_keep_active(clients)  # self-schedules per-client
+            except Exception as e:
+                _log_exc(e)  # one bad cycle must never kill the watchdog
 
     def _update_running(self, clients: list[dict]):
         btid_map = {c["btid"]: c for c in clients if c["btid"]}
@@ -1244,8 +1247,17 @@ class App(ctk.CTk):
         focus flicker is a single brief blip instead of every client at once,
         with randomized 200-320s per-client intervals. force=True (Nudge Now)
         does them all. Returns False while the user is mid-input."""
-        if launcher.last_input_ms() < 1500:
-            return False
+        lull = launcher.last_input_ms()
+        if not force and lull < 300:
+            # brief courtesy window only — a 1.5s guard starves nudges
+            # entirely during normal PC use (any input counts), and clicking
+            # Nudge Now is itself input. overdue clients bypass below.
+            pass_overdue = [
+                t for t in self._collect_afk_targets(clients)
+                if time.time() - self._afk_due.get(t[0], time.time()) > 90
+            ]
+            if not pass_overdue:
+                return False
         targets = self._collect_afk_targets(clients)
         # prune schedules for clients that are gone/disabled
         live = {t[0] for t in targets}
